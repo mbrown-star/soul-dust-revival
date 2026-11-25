@@ -128,6 +128,11 @@ the live count is a UX aid, the server check is the actual gate:
 | Facebook | 63,206 characters |
 | Instagram | 2,200 characters (caption) |
 
+X counts text its own way, and `xPostLength()` in `lib/data/socialPlatforms.ts` copies it:
+every link or bare domain (`souldustrevival.com`) counts as 23 characters (t.co), each
+emoji as 2, and most non-Latin scripts as 2 per character. A post at 278 raw characters
+with one bare domain is 282 on X and gets rejected. Facebook and Instagram count plainly.
+
 Instagram additionally has no text-only post type — an image is required, enforced at
 both the composer and the API route.
 

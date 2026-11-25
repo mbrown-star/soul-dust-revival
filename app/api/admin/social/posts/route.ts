@@ -4,7 +4,7 @@ import { getDb } from "@/lib/db/client";
 import { socialPosts, socialPostTargets } from "@/lib/db/schema";
 import { desc, eq, inArray } from "drizzle-orm";
 import { socialPostCreateSchema, socialPostTargetUpdateSchema } from "@/lib/validation/schemas";
-import { PLATFORM_LIMITS } from "@/lib/data/socialPlatforms";
+import { PLATFORM_LIMITS, fitsPlatform, postLength } from "@/lib/data/socialPlatforms";
 
 export async function POST(req: NextRequest) {
   const session = await requireAdmin();
@@ -22,11 +22,11 @@ export async function POST(req: NextRequest) {
   // actual gate. Any request that skipped/bypassed the UI still gets
   // checked against the platform's real limit before it's ever scheduled.
   for (const target of body.targets) {
-    if (body.body.length > PLATFORM_LIMITS[target.platform]) {
+    if (!fitsPlatform(target.platform, body.body)) {
       return NextResponse.json(
         {
           error: "over_character_limit",
-          message: `Post is ${body.body.length} characters, over ${target.platform}'s ${PLATFORM_LIMITS[target.platform]}-character limit.`,
+          message: `Post is ${postLength(target.platform, body.body)} characters as ${target.platform} counts them, over ${target.platform}'s ${PLATFORM_LIMITS[target.platform]}-character limit.`,
         },
         { status: 400 }
       );

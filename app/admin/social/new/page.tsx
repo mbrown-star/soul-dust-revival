@@ -2,7 +2,14 @@
 
 import { useState, useId, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
-import { ALL_PLATFORMS, PLATFORM_LIMITS, PLATFORM_LABELS, SocialPlatform } from "@/lib/data/socialPlatforms";
+import {
+  ALL_PLATFORMS,
+  PLATFORM_LIMITS,
+  PLATFORM_LABELS,
+  SocialPlatform,
+  fitsPlatform,
+  postLength,
+} from "@/lib/data/socialPlatforms";
 import { UploadError, uploadFileToR2 } from "@/lib/r2/browserUpload";
 import { IMAGE_UPLOAD_MAX_BYTES } from "@/lib/uploads/limits";
 import { firstLocalRun, localTimeZoneLabel, localToday, toUtcSchedule } from "@/lib/social/localSchedule";
@@ -205,7 +212,7 @@ export default function NewSocialPostPage() {
   const canSubmit =
     body.length > 0 &&
     activePlatforms.length > 0 &&
-    activePlatforms.every((p) => body.length <= PLATFORM_LIMITS[p]) &&
+    activePlatforms.every((p) => fitsPlatform(p, body)) &&
     !(selected.instagram && !imageUrl) &&
     !uploading;
 
@@ -265,11 +272,12 @@ export default function NewSocialPostPage() {
         />
         <div className="flex gap-4 mt-1 text-xs">
           {ALL_PLATFORMS.map((p) => (
-            <span key={p} className={body.length > PLATFORM_LIMITS[p] ? "text-error font-medium" : "text-moss"}>
-              {PLATFORM_LABELS[p]}: {body.length}/{PLATFORM_LIMITS[p]}
+            <span key={p} className={fitsPlatform(p, body) ? "text-moss" : "text-error font-medium"}>
+              {PLATFORM_LABELS[p]}: {postLength(p, body)}/{PLATFORM_LIMITS[p]}
             </span>
           ))}
         </div>
+        <p className="mt-1 text-xs text-moss">X counts every link as 23 characters and each emoji as 2.</p>
       </div>
 
       {/* Image */}

@@ -4,7 +4,7 @@ import { getConnection } from "@/lib/social/connections";
 import { gatherProjectContext, PROMOTION_RULES } from "@/lib/ai/projectContext";
 import { requestClaudeText } from "@/lib/ai/claude";
 import { socialSuggestSchema } from "@/lib/validation/schemas";
-import { PLATFORM_LIMITS } from "@/lib/data/socialPlatforms";
+import { PLATFORM_LIMITS, X_LINK_LENGTH } from "@/lib/data/socialPlatforms";
 
 /**
  * Generates draft post text grounded in this project's own public content
@@ -35,7 +35,11 @@ export async function POST(req: NextRequest) {
 
   const context = await gatherProjectContext();
 
-  const limitsNote = platforms.map((p) => `${p}: ${PLATFORM_LIMITS[p]} characters max`).join(", ");
+  const limitsNote =
+    platforms.map((p) => `${p}: ${PLATFORM_LIMITS[p]} characters max`).join(", ") +
+    (platforms.includes("x")
+      ? `. X counts every link or bare domain (e.g. souldustrevival.com) as ${X_LINK_LENGTH} characters and each emoji as 2, so leave room for that`
+      : "");
 
   const systemPrompt = `You write social media posts for Soul Dust Revival, a Christian men's discipleship platform centered on Psalm 119:25 ("My soul clings to the dust; Revive me according to Your word.", NKJV). Voice: direct, honest, unadorned — never sales-y, never using more than one exclamation point in a post, no hashtag stuffing (0-2 relevant hashtags at most).
 
