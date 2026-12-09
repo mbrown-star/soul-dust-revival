@@ -51,6 +51,54 @@ export function promptKey(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+/**
+ * Picks the question block each station reuses: the block whose prompt
+ * matches, or one the importer extended with text after the question. With
+ * `byPosition`, a station still unmatched takes the block the lesson's
+ * current tabbed content already uses at that station (a question the
+ * author reworded, e.g. "Where have I…" → "Where have you…"), so readers'
+ * answers stay with it. Every block reused under different wording is
+ * returned in `corrected`, for its prompt to be rewritten.
+ */
+export function matchQuestionBlocks(
+  questions: string[],
+  blocks: { id: string; prompt: string | null }[],
+  previousIds: (string | undefined)[],
+  byPosition: boolean
+): { reuse: (string | null)[]; corrected: Set<string>; byPositionCount: number } {
+  const free = new Map(blocks.map((b) => [promptKey(b.prompt ?? ""), b.id]));
+  const corrected = new Set<string>();
+  const take = (key: string) => {
+    const id = free.get(key);
+    free.delete(key);
+    return id ?? null;
+  };
+  const reuse: (string | null)[] = questions.map((q) => {
+    const key = promptKey(q);
+    if (free.has(key)) return take(key);
+    // A prompt the importer extended with text that follows the question.
+    const longer = key.length >= 20 ? [...free.keys()].find((k) => k.startsWith(key)) : undefined;
+    if (longer === undefined) return null;
+    const id = take(longer);
+    if (id) corrected.add(id);
+    return id;
+  });
+  let byPositionCount = 0;
+  if (byPosition) {
+    const freeIds = new Map([...free.entries()].map(([key, id]) => [id, key]));
+    reuse.forEach((id, i) => {
+      const previous = previousIds[i];
+      if (id || !previous || !freeIds.has(previous)) return;
+      free.delete(freeIds.get(previous)!);
+      freeIds.delete(previous);
+      reuse[i] = previous;
+      corrected.add(previous);
+      byPositionCount++;
+    });
+  }
+  return { reuse, corrected, byPositionCount };
+}
+
 /** The fields the reader uses, in StudyWeekContent's shape; parser extras are left behind. */
 export function toWeekContent(week: ParsedWeek, stations: StudyStation[]): StudyWeekContent {
   return {
@@ -107,7 +155,8 @@ async function main() {
   const file = arg("--weeks");
   const apply = process.argv.includes("--apply");
   const replace = process.argv.includes("--replace");
-  if (!slug || !file) throw new Error("Usage: --study <slug> --weeks <file.json> [--apply]");
+  const byPosition = process.argv.includes("--match-by-position");
+  if (!slug || !file) throw new Error("Usage: --study <slug> --weeks <file.json> [--replace [--match-by-position]] [--apply]");
 
   const weeks: ParsedWeek[] = JSON.parse(readFileSync(file, "utf-8"));
   const db = await getDb();
@@ -142,19 +191,13 @@ async function main() {
       .select({ id: contentBlocks.id, type: contentBlocks.type, prompt: contentBlocks.questionPrompt })
       .from(contentBlocks)
       .where(and(eq(contentBlocks.lessonId, lesson.id), eq(contentBlocks.type, "question")));
-    const free = new Map(blocks.map((b) => [promptKey(b.prompt ?? ""), b.id]));
-    const corrected = new Set<string>();
-    const reuse = week.stations.map((st) => {
-      const key = promptKey(st.question);
-      let found = free.has(key) ? key : null;
-      // A prompt the importer extended with text that follows the question.
-      if (!found && key.length >= 20) found = [...free.keys()].find((k) => k.startsWith(key)) ?? null;
-      if (!found) return null;
-      const id = free.get(found)!;
-      free.delete(found);
-      if (found !== key) corrected.add(id);
-      return id;
-    });
+    const previousIds = (lesson.studyContent?.stations ?? []).map((st) => st.questionBlockId);
+    const { reuse, corrected, byPositionCount } = matchQuestionBlocks(
+      week.stations.map((st) => st.question),
+      blocks,
+      previousIds,
+      byPosition
+    );
 
     // Validate with a placeholder id for stations that will get a new block.
     const placeholder = "00000000-0000-4000-8000-000000000000";
@@ -169,7 +212,8 @@ async function main() {
     const titleNote = lesson.title === `Week ${week.week}: ${week.title}` ? "" : `  (lesson title "${lesson.title}")`;
     console.log(
       `  Week ${week.week}: ${week.title} — ${week.stations.length} stations ` +
-        `(${reuse.filter(Boolean).length} reuse a question block${corrected.size ? `, ${corrected.size} with its prompt corrected` : ""}, ` +
+        `(${reuse.filter(Boolean).length} reuse a question block${corrected.size ? `, ${corrected.size} with its prompt corrected` : ""}` +
+        `${byPositionCount ? `, ${byPositionCount} matched by position` : ""}, ` +
         `${reuse.filter((r) => !r).length} new), ` +
         `${week.passage.length} verses${lesson.published ? ", staged as unpublished changes" : ""}${titleNote}`
     );

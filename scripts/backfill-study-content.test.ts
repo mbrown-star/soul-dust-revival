@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { promptKey, toWeekContent } from "./backfill-study-content";
+import { matchQuestionBlocks, promptKey, toWeekContent } from "./backfill-study-content";
 import { studyWeekContentSchema } from "@/lib/validation/schemas";
 
 const week = {
@@ -68,5 +68,43 @@ describe("backfill-study-content", () => {
       []
     );
     expect(timed).not.toHaveProperty("prayerLines");
+  });
+});
+
+describe("matchQuestionBlocks", () => {
+  const blocks = [
+    { id: "a", prompt: "Where have I quietly stopped asking God for something?" },
+    { id: "b", prompt: "Am I treating my assessment as the complete one?" },
+  ];
+  const reworded = ["Where have you quietly stopped asking God for something?", "Are you treating your assessment as the complete one?"];
+
+  it("reuses a block whose prompt matches, without correcting it", () => {
+    const r = matchQuestionBlocks([blocks[0]!.prompt, blocks[1]!.prompt], blocks, [], false);
+    expect(r.reuse).toEqual(["a", "b"]);
+    expect(r.corrected.size).toBe(0);
+  });
+
+  it("leaves reworded questions unmatched unless asked to match by position", () => {
+    const r = matchQuestionBlocks(reworded, blocks, ["a", "b"], false);
+    expect(r.reuse).toEqual([null, null]);
+  });
+
+  it("matches reworded questions to the block already at that station, and corrects the prompt", () => {
+    const r = matchQuestionBlocks(reworded, blocks, ["a", "b"], true);
+    expect(r.reuse).toEqual(["a", "b"]);
+    expect([...r.corrected]).toEqual(["a", "b"]);
+    expect(r.byPositionCount).toBe(2);
+  });
+
+  it("never takes a block by position that a prompt match already claimed", () => {
+    // Station 2's question now matches block a; station 1 was a, so it gets nothing.
+    const r = matchQuestionBlocks(["Something new entirely, never asked before", blocks[0]!.prompt], blocks, ["a", "b"], true);
+    expect(r.reuse).toEqual([null, "a"]);
+    expect(r.byPositionCount).toBe(0);
+  });
+
+  it("ignores a previous block id that isn't a question block of this lesson", () => {
+    const r = matchQuestionBlocks(reworded, blocks, ["zzz", undefined], true);
+    expect(r.reuse).toEqual([null, null]);
   });
 });

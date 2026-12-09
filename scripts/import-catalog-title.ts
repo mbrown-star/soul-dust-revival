@@ -202,7 +202,7 @@ async function main() {
     existingProductId = study.productId;
     console.log(
       (filesOnly ? `  keeping the ${existing.length} lessons of study ${study.id}; replacing` : `  replacing the ${existing.length} draft lessons of study ${study.id}`) +
-        (replaceFiles ? `, its manuscript, and the cover of product ${study.productId}` : " (product and covers unchanged)")
+        (replaceFiles ? `${filesOnly ? " its" : ", its"} manuscript and the cover of product ${study.productId}` : " (product and covers unchanged)")
     );
   } else {
     const clashes = [
