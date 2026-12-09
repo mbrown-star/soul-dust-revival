@@ -25,6 +25,11 @@
  * title, description, prices and flags are left alone. The old R2 objects
  * stay, unreferenced (covers are cached as immutable, so keys never reuse).
  *
+ * --files-only replaces just the cover and the stored manuscript, leaving
+ * every lesson as it is, so it is allowed on a published study (readers'
+ * answers and progress are untouched). Update a published study's weeks with
+ * scripts/backfill-study-content.ts --replace, which stages them for review.
+ *
  * The cover folder holds the cover PDF plus a metadata .json (two layouts
  * exist: `title_fields` with back_hook/back_para_*, or `front`/`back` with
  * hook/paragraphs); its back-cover copy becomes the description. Parsing and
@@ -54,10 +59,11 @@ const coversDir = option("--covers");
 const manuscriptPath = option("--manuscript");
 const kindArg = option("--kind") as Kind | undefined;
 const apply = args.includes("--apply");
-const replaceFiles = args.includes("--replace");
+const filesOnly = args.includes("--files-only");
+const replaceFiles = filesOnly || args.includes("--replace");
 const replaceLessons = replaceFiles || args.includes("--replace-lessons");
 if (!coversDir || !manuscriptPath) {
-  console.error('Usage: scripts/import-catalog-title.ts --covers "<dir>" --manuscript "<pdf>" [--kind study|devotional|book] [--replace | --replace-lessons] [--apply]');
+  console.error('Usage: scripts/import-catalog-title.ts --covers "<dir>" --manuscript "<pdf>" [--kind study|devotional|book] [--replace [--files-only] | --replace-lessons] [--apply]');
   process.exit(1);
 }
 if (kindArg && !["study", "devotional", "book"].includes(kindArg)) {
@@ -177,11 +183,13 @@ async function main() {
   if (replaceLessons) {
     const [study] = await db.select().from(studies).where(eq(studies.slug, slug));
     if (!study) throw new Error(`No study with slug ${slug} to replace lessons in.`);
-    if (study.published) throw new Error(`${title} is published; not replacing its lessons.`);
+    if (study.published && !filesOnly) {
+      throw new Error(`${title} is published; not replacing its lessons. Pass --files-only to replace just its cover and manuscript.`);
+    }
     const existing = await db.select({ id: lessons.id, published: lessons.published }).from(lessons).where(eq(lessons.studyId, study.id));
-    if (existing.some((l) => l.published)) throw new Error(`${title} has a published lesson; not replacing its lessons.`);
+    if (!filesOnly && existing.some((l) => l.published)) throw new Error(`${title} has a published lesson; not replacing its lessons.`);
     const ids = existing.map((l) => l.id);
-    if (ids.length) {
+    if (ids.length && !filesOnly) {
       const blockIds = (await db.select({ id: contentBlocks.id }).from(contentBlocks).where(inArray(contentBlocks.lessonId, ids))).map((b) => b.id);
       const answers = blockIds.length ? await db.select({ id: responses.id }).from(responses).where(inArray(responses.contentBlockId, blockIds)) : [];
       const progress = await db.select({ id: lessonProgress.id }).from(lessonProgress).where(inArray(lessonProgress.lessonId, ids));
@@ -193,7 +201,7 @@ async function main() {
     existingStudyId = study.id;
     existingProductId = study.productId;
     console.log(
-      `  replacing the ${existing.length} draft lessons of study ${study.id}` +
+      (filesOnly ? `  keeping the ${existing.length} lessons of study ${study.id}; replacing` : `  replacing the ${existing.length} draft lessons of study ${study.id}`) +
         (replaceFiles ? `, its manuscript, and the cover of product ${study.productId}` : " (product and covers unchanged)")
     );
   } else {
@@ -277,7 +285,7 @@ async function main() {
             .innerJoin(contentBlocks, eq(responses.contentBlockId, contentBlocks.id))
             .where(inArray(contentBlocks.lessonId, oldIds))
         : [];
-      if (!study || study.published || old.some((l) => l.published) || progress.length || answers.length) {
+      if (!study || (!filesOnly && (study.published || old.some((l) => l.published) || progress.length || answers.length))) {
         throw new Error(`${title} was published or read since the checks; nothing written.`);
       }
       await tx
@@ -296,13 +304,17 @@ async function main() {
         .update(studies)
         .set({ coverImageUrl: studyCoverUrl, sourceFileUrl, sourceFileName: path.basename(manuscriptPath!).slice(0, 200) })
         .where(eq(studies.id, studyId));
+      if (filesOnly) return;
       if (oldIds.length) {
         await tx.delete(contentBlocks).where(inArray(contentBlocks.lessonId, oldIds));
         await tx.delete(lessons).where(inArray(lessons.id, oldIds));
       }
       await insertDraftLessons(tx, studyId, parsed);
     });
-    console.log(`  ✓ product ${productId}: new cover; study ${studyId}: new manuscript and ${parsed.length} draft lessons`);
+    console.log(
+      `  ✓ product ${productId}: new cover; study ${studyId}: new manuscript` +
+        (filesOnly ? " (lessons unchanged)" : ` and ${parsed.length} draft lessons`)
+    );
     return;
   }
 
