@@ -18,6 +18,13 @@
  * It only touches a study that is unpublished, with every lesson a draft and
  * no reader answers or progress, so nothing anyone has seen or written changes.
  *
+ * --replace does the same for a title whose files were redone (a new trim
+ * size, say): under the same rules it also uploads the new cover PDF, its
+ * crops and the new manuscript to fresh R2 keys and repoints the product and
+ * study at them, in the same transaction as the lessons. The product's
+ * title, description, prices and flags are left alone. The old R2 objects
+ * stay, unreferenced (covers are cached as immutable, so keys never reuse).
+ *
  * The cover folder holds the cover PDF plus a metadata .json (two layouts
  * exist: `title_fields` with back_hook/back_para_*, or `front`/`back` with
  * hook/paragraphs); its back-cover copy becomes the description. Parsing and
@@ -47,9 +54,10 @@ const coversDir = option("--covers");
 const manuscriptPath = option("--manuscript");
 const kindArg = option("--kind") as Kind | undefined;
 const apply = args.includes("--apply");
-const replaceLessons = args.includes("--replace-lessons");
+const replaceFiles = args.includes("--replace");
+const replaceLessons = replaceFiles || args.includes("--replace-lessons");
 if (!coversDir || !manuscriptPath) {
-  console.error('Usage: scripts/import-catalog-title.ts --covers "<dir>" --manuscript "<pdf>" [--kind study|devotional|book] [--apply]');
+  console.error('Usage: scripts/import-catalog-title.ts --covers "<dir>" --manuscript "<pdf>" [--kind study|devotional|book] [--replace | --replace-lessons] [--apply]');
   process.exit(1);
 }
 if (kindArg && !["study", "devotional", "book"].includes(kindArg)) {
@@ -132,6 +140,25 @@ async function put(key: string, body: Uint8Array | Buffer, contentType: string) 
   return r2PublicUrl(key);
 }
 
+type Tx = Parameters<Parameters<Awaited<ReturnType<typeof getDb>>["transaction"]>[0]>[0];
+type ParsedLessons = Awaited<ReturnType<typeof parseStudyDocument>>;
+
+/** Inserts every parsed lesson as a draft, in order, with its content blocks. */
+async function insertDraftLessons(tx: Tx, studyId: string, parsed: ParsedLessons) {
+  if (!parsed.length) return;
+  const inserted = await tx
+    .insert(lessons)
+    .values(parsed.map((l, i) => ({ studyId, title: l.title.slice(0, 200), orderIndex: i, published: false })))
+    .returning();
+  const byOrder = new Map(inserted.map((l) => [l.orderIndex, l]));
+  const blocks = parsed.flatMap((l, i) => {
+    const lesson = byOrder.get(i);
+    if (!lesson) throw new Error(`Lesson ${i} was not inserted`);
+    return toContentBlockInserts(lesson.id, l.blocks);
+  });
+  if (blocks.length) await tx.insert(contentBlocks).values(blocks);
+}
+
 async function main() {
   const meta = readMetadata(coversDir!);
   const kind: Kind = kindArg ?? (/DEVOTIONAL(?! STUDY)/i.test(meta.kindLine ?? "") ? "devotional" : "study");
@@ -146,6 +173,7 @@ async function main() {
 
   const db = await getDb();
   let existingStudyId: string | null = null;
+  let existingProductId: string | null = null;
   if (replaceLessons) {
     const [study] = await db.select().from(studies).where(eq(studies.slug, slug));
     if (!study) throw new Error(`No study with slug ${slug} to replace lessons in.`);
@@ -161,8 +189,13 @@ async function main() {
         throw new Error(`${title} has ${answers.length} answers and ${progress.length} progress rows; not replacing its lessons.`);
       }
     }
+    if (replaceFiles && !study.productId) throw new Error(`${title} has no linked product to replace the cover of.`);
     existingStudyId = study.id;
-    console.log(`  replacing the ${existing.length} draft lessons of study ${study.id} (product and covers unchanged)`);
+    existingProductId = study.productId;
+    console.log(
+      `  replacing the ${existing.length} draft lessons of study ${study.id}` +
+        (replaceFiles ? `, its manuscript, and the cover of product ${study.productId}` : " (product and covers unchanged)")
+    );
   } else {
     const clashes = [
       ...(await db.select({ id: products.id }).from(products).where(eq(products.slug, slug))).map(() => "a product"),
@@ -193,7 +226,7 @@ async function main() {
     console.log(`  introduction: ${text.length} characters, "${text.slice(0, 60)}…${text.slice(-90)}"`);
   }
 
-  if (existingStudyId) {
+  if (existingStudyId && !replaceFiles) {
     if (!apply) return;
     const studyId = existingStudyId;
     await db.transaction(async (tx) => {
@@ -202,13 +235,7 @@ async function main() {
         await tx.delete(contentBlocks).where(inArray(contentBlocks.lessonId, old));
         await tx.delete(lessons).where(inArray(lessons.id, old));
       }
-      const inserted = await tx
-        .insert(lessons)
-        .values(parsed.map((l, i) => ({ studyId, title: l.title.slice(0, 200), orderIndex: i, published: false })))
-        .returning();
-      const byOrder = new Map(inserted.map((l) => [l.orderIndex, l]));
-      const blocks = parsed.flatMap((l, i) => toContentBlockInserts(byOrder.get(i)!.id, l.blocks));
-      if (blocks.length) await tx.insert(contentBlocks).values(blocks);
+      await insertDraftLessons(tx, studyId, parsed);
     });
     console.log(`  ✓ replaced with ${parsed.length} draft lessons`);
     return;
@@ -224,6 +251,60 @@ async function main() {
   );
 
   if (!apply) return;
+
+  if (existingStudyId && existingProductId) {
+    const studyId = existingStudyId;
+    const productId = existingProductId;
+    const folder = crypto.randomUUID();
+    const [coverPdfUrl, backImageUrl, frontImageUrl, studyCoverUrl, sourceFileUrl] = await Promise.all([
+      put(`book-covers/${folder}/source.pdf`, coverPdf, "application/pdf"),
+      put(`book-covers/${folder}/back.jpg`, cover.back, "image/jpeg"),
+      put(`book-covers/${folder}/front.jpg`, cover.front, "image/jpeg"),
+      put(`study-covers/${crypto.randomUUID()}/front.jpg`, cover.front, "image/jpeg"),
+      put(`study-sources/${crypto.randomUUID()}.pdf`, manuscript, "application/pdf"),
+    ]);
+    await db.transaction(async (tx) => {
+      // Re-checked inside the transaction: nothing published or answered
+      // since the dry run's checks.
+      const [study] = await tx.select({ published: studies.published }).from(studies).where(eq(studies.id, studyId));
+      const old = await tx.select({ id: lessons.id, published: lessons.published }).from(lessons).where(eq(lessons.studyId, studyId));
+      const oldIds = old.map((l) => l.id);
+      const progress = oldIds.length ? await tx.select({ id: lessonProgress.id }).from(lessonProgress).where(inArray(lessonProgress.lessonId, oldIds)) : [];
+      const answers = oldIds.length
+        ? await tx
+            .select({ id: responses.id })
+            .from(responses)
+            .innerJoin(contentBlocks, eq(responses.contentBlockId, contentBlocks.id))
+            .where(inArray(contentBlocks.lessonId, oldIds))
+        : [];
+      if (!study || study.published || old.some((l) => l.published) || progress.length || answers.length) {
+        throw new Error(`${title} was published or read since the checks; nothing written.`);
+      }
+      await tx
+        .update(products)
+        .set({
+          imageUrl: frontImageUrl,
+          imageWidth: cover.frontWidth,
+          imageHeight: cover.frontHeight,
+          backImageUrl,
+          backImageWidth: cover.backWidth,
+          backImageHeight: cover.backHeight,
+          coverPdfUrl,
+        })
+        .where(eq(products.id, productId));
+      await tx
+        .update(studies)
+        .set({ coverImageUrl: studyCoverUrl, sourceFileUrl, sourceFileName: path.basename(manuscriptPath!).slice(0, 200) })
+        .where(eq(studies.id, studyId));
+      if (oldIds.length) {
+        await tx.delete(contentBlocks).where(inArray(contentBlocks.lessonId, oldIds));
+        await tx.delete(lessons).where(inArray(lessons.id, oldIds));
+      }
+      await insertDraftLessons(tx, studyId, parsed);
+    });
+    console.log(`  ✓ product ${productId}: new cover; study ${studyId}: new manuscript and ${parsed.length} draft lessons`);
+    return;
+  }
 
   const id = crypto.randomUUID();
   const [coverPdfUrl, backImageUrl, frontImageUrl, sourceFileUrl] = await Promise.all([
@@ -283,15 +364,7 @@ async function main() {
       .returning();
     if (!study) throw new Error("Study insert returned no row");
 
-    if (parsed.length) {
-      const inserted = await tx
-        .insert(lessons)
-        .values(parsed.map((l, i) => ({ studyId: study.id, title: l.title.slice(0, 200), orderIndex: i, published: false })))
-        .returning();
-      const byOrder = new Map(inserted.map((l) => [l.orderIndex, l]));
-      const blocks = parsed.flatMap((l, i) => toContentBlockInserts(byOrder.get(i)!.id, l.blocks));
-      if (blocks.length) await tx.insert(contentBlocks).values(blocks);
-    }
+    await insertDraftLessons(tx, study.id, parsed);
     return { productId: product.id, studyId: study.id };
   });
 
